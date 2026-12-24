@@ -458,4 +458,4 @@ public ResponseEntity<String> verify(@RequestParam Map<String, String> query) {
 
 ## 📄 License
 
-MIT License.
+[MIT](LICENSE)
