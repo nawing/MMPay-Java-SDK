@@ -46,7 +46,7 @@ SDKOptions options = new SDKOptions(
     "YOUR_APP_ID",
     "YOUR_PUBLISHABLE_KEY", 
     "YOUR_SECRET_KEY",
-    "https://xxx.myanmyanpay.com" 
+    "https://ezapi.myanmyanpay.com" 
 );  
 MMPaySDK mmpayX = new MMPaySDK(options); 
 ```
