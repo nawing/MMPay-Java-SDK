@@ -251,9 +251,18 @@ The **listen** performs the mandatory Signature and Nonce verification and emits
 | **customMessage**     | `string` | No | User provided custom message |
 
 
-**Implementation With Spring Boot Framework**
+**Implementation With Spring Boot**
 
-```java 
+```properties
+# application.properties
+mmpay.app-id=${MMPAY_APP_ID}
+mmpay.publishable-key=${MMPAY_PUBLISHABLE_KEY}
+mmpay.secret-key=${MMPAY_SECRET_KEY}
+mmpay.api-base-url=${MMPAY_API_URL}
+mmpay.verify-token=${MMPAY_VERIFY_TOKEN}
+```
+
+```java
 package com.yourcompany.app.config;
 
 import com.mmpay.sdk.MMPaySDK;
@@ -269,46 +278,26 @@ public class MMPayConfig {
 
     private static final Logger log = LoggerFactory.getLogger(MMPayConfig.class);
 
-    @Value("${mmpay.app-id}")
-    private String appId;
-
-    @Value("${mmpay.publishable-key}")
-    private String publishableKey;
-
-    @Value("${mmpay.secret-key}")
-    private String secretKey;
-
-    @Value("${mmpay.api-base-url:https://api.myanmyanpay.com}")
-    private String apiBaseUrl;
-
     @Bean
-    public MMPaySDK mmPaySDK() {
-        SDKOptions options = new SDKOptions();
-        options.appId = appId;
-        options.publishableKey = publishableKey;
-        options.secretKey = secretKey;
-        options.apiBaseUrl = apiBaseUrl;
+    public MMPaySDK mmPaySDK(
+            @Value("${mmpay.app-id}") String appId,
+            @Value("${mmpay.publishable-key}") String publishableKey,
+            @Value("${mmpay.secret-key}") String secretKey,
+            @Value("${mmpay.api-base-url}") String apiBaseUrl) {
 
-        MMPaySDK mmpayX = new MMPaySDK(options);
-
-        // Attach listeners exactly ONCE during application startup
-        mmpayX.onTxCreate(tx -> {
-            log.info("Payment Created for order: {}", tx.get("orderId"));
-        }).onTxSuccess(tx -> {
-            // Update your database order status here
-            log.info("Payment Successful for order: {}", tx.get("orderId"));
-        }).onTxFail(tx -> {
-            log.error("Payment Failed for order: {}", tx.get("orderId"));
-        }).onTxCancel(tx -> {
-            log.info("Payment Cancelled for order: {}", tx.get("orderId"));
-        }).onTxExpire(tx -> {
-            log.info("Payment Expired for order: {}", tx.get("orderId"));
-        }).onHeartbeat(tx -> {
-            log.info("Heartbeat received for order: {}", tx.get("orderId"));
-        }).onError(error -> {
-            log.error("MMPay SDK Error: ", error);
-        });
-        return mmpayX;
+        // Attach listeners once, during application startup
+        return new MMPaySDK(new SDKOptions(appId, publishableKey, secretKey, apiBaseUrl))
+                .onTxCreate(tx -> log.info("Created: {}", tx.get("orderId")))
+                .onTxSuccess(tx -> {
+                    // Update your database order status here
+                    log.info("Success: {}", tx.get("orderId"));
+                })
+                .onTxFail(tx -> log.info("Failed: {}", tx.get("orderId")))
+                .onTxRefund(tx -> log.info("Refunded: {}", tx.get("orderId")))
+                .onTxCancel(tx -> log.info("Cancelled: {}", tx.get("orderId")))
+                .onTxExpire(tx -> log.info("Expired: {}", tx.get("orderId")))
+                .onHeartbeat(tx -> log.info("Already sent event coming in again: {}", tx.get("orderId")))
+                .onError(error -> log.error("MMPay webhook", error));
     }
 }
 ```
@@ -317,36 +306,76 @@ public class MMPayConfig {
 package com.yourcompany.app.controller;
 
 import com.mmpay.sdk.MMPaySDK;
+import com.mmpay.sdk.model.PaymentRequest;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Map;
+
+@RestController
+public class PaymentController {
+
+    private final MMPaySDK mmPaySDK;
+
+    public PaymentController(MMPaySDK mmPaySDK) {
+        this.mmPaySDK = mmPaySDK;
+    }
+
+    @PostMapping("/orders/{order}/pay")
+    public Map<String, Object> pay(@PathVariable("order") String order) throws Exception {
+        PaymentRequest request = new PaymentRequest();
+        request.orderId = order;
+        request.amount = 5000; // Read the amount from your database, never from the browser
+
+        return Map.of("qr", mmPaySDK.pay(request).get("qr"));
+    }
+}
+```
+
+```java
+package com.yourcompany.app.controller;
+
+import com.mmpay.sdk.MMPaySDK;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
 
 @RestController
-@RequestMapping("/api/webhooks")
+@RequestMapping("/webhooks/mmpay")
 public class MMPayWebhookController {
 
     private final MMPaySDK mmPaySDK;
+    private final String verifyToken;
 
-    // Spring automatically injects the Singleton bean we defined above
-    public MMPayWebhookController(MMPaySDK mmPaySDK) {
+    public MMPayWebhookController(MMPaySDK mmPaySDK, @Value("${mmpay.verify-token}") String verifyToken) {
         this.mmPaySDK = mmPaySDK;
+        this.verifyToken = verifyToken;
     }
 
-    @PostMapping("/mmpay")
-    public ResponseEntity<Map<String, Boolean>> handleMMPayWebhook(
+    // Receives payment events. A wrong signature goes to the onError listener.
+    @PostMapping
+    public Map<String, Boolean> handle(
             @RequestHeader("X-Mmpay-Nonce") String nonce,
             @RequestHeader("X-Mmpay-Signature") String signature,
-            @RequestBody String payloadString) {
+            @RequestBody String payload) {
+        mmPaySDK.listen(payload, nonce, signature);
+        return Map.of("received", true);
+    }
 
-        // Verifies the signature and calls the matching listener.
-        // A failure, such as a signature mismatch, goes to the onError listener.
-        mmPaySDK.listen(payloadString, nonce, signature);
-        return ResponseEntity.ok(Map.of("received", true));
+    // Answers the console's "Verify and save" check, see section 7
+    @GetMapping(produces = "text/plain")
+    public ResponseEntity<String> verify(@RequestParam Map<String, String> query) {
+        String challenge = mmPaySDK.verifyWebhook(query, verifyToken);
+        if (challenge == null) {
+            return ResponseEntity.status(403).body("Forbidden");
+        }
+        return ResponseEntity.ok(challenge);
     }
 }
 ```
-
 
 ---
 
@@ -378,15 +407,11 @@ verifyWebhook(Map<String, String> query, String verifyToken)
 
 It returns the challenge when the request is valid, and `null` when it is not. It throws `IllegalArgumentException` if `verifyToken` is empty.
 
-**Implementation**
+**Implementation With Spring Boot**
 
 ```java
-// Add to MMPayWebhookController
-@Value("${mmpay.verify-token}")
-private String verifyToken;
-
-@GetMapping(value = "/mmpay", produces = "text/plain")
-public ResponseEntity<String> verifyMMPayWebhook(@RequestParam Map<String, String> query) {
+@GetMapping(produces = "text/plain")
+public ResponseEntity<String> verify(@RequestParam Map<String, String> query) {
     String challenge = mmPaySDK.verifyWebhook(query, verifyToken);
     if (challenge == null) {
         return ResponseEntity.status(403).body("Forbidden");
