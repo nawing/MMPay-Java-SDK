@@ -2,26 +2,36 @@
 
 package com.mmpay.sdk;
 
-import com.mmpay.sdk.model.Item;
 import com.mmpay.sdk.model.PaymentRequest;
 import com.mmpay.sdk.model.PayGetRequest;
 import com.mmpay.sdk.model.PayCancelRequest;
 import com.mmpay.sdk.model.SDKOptions;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.SerializableString;
+import com.fasterxml.jackson.core.io.CharacterEscapes;
+import com.fasterxml.jackson.core.io.SerializedString;
+import com.fasterxml.jackson.databind.JsonSerializer;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.SerializerProvider;
+import com.fasterxml.jackson.databind.module.SimpleModule;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -36,7 +46,6 @@ public class MMPaySDK {
     private final boolean isSandbox;
     private final HttpClient httpClient;
     private final ObjectMapper mapper;
-    private String btoken;
 
     // Event listeners
     private final Map<String, List<Consumer<Object>>> listeners = new HashMap<>();
@@ -50,9 +59,39 @@ public class MMPaySDK {
         
         this.httpClient = HttpClient.newHttpClient();
         
-        // Configure Jackson to mimic JS JSON.stringify (Compact, ignore nulls)
+        // Configure Jackson to match JS JSON.stringify, the form the server signs: compact,
+        // no nulls, and 5000.0 written as 5000 (any other form fails with KA0003)
         this.mapper = new ObjectMapper();
         this.mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+        JsonSerializer<Double> jsNumber = new JsonSerializer<Double>() {
+            @Override
+            public void serialize(Double value, JsonGenerator gen, SerializerProvider provider) throws IOException {
+                gen.writeNumber(BigDecimal.valueOf(value).stripTrailingZeros().toPlainString());
+            }
+        };
+        this.mapper.registerModule(new SimpleModule()
+                .addSerializer(Double.class, jsNumber)
+                .addSerializer(Double.TYPE, jsNumber));
+        this.mapper.getFactory().setCharacterEscapes(new JsEscapes());
+    }
+
+    // Jackson writes control characters in upper case hex, JavaScript in lower case
+    private static class JsEscapes extends CharacterEscapes {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public int[] getEscapeCodesForAscii() {
+            int[] escapes = CharacterEscapes.standardAsciiEscapesForJSON();
+            for (int c = 0; c < 0x20; c++) {
+                if (escapes[c] == ESCAPE_STANDARD) escapes[c] = ESCAPE_CUSTOM;
+            }
+            return escapes;
+        }
+
+        @Override
+        public SerializableString getEscapeSequence(int c) {
+            return c < 0x20 ? new SerializedString(String.format("\\u%04x", c)) : null;
+        }
     }
 
     // --- Core Helpers ---
@@ -77,21 +116,21 @@ public class MMPaySDK {
         return hexString.toString();
     }
 
-    private Map<String, Object> sendRequest(String endpoint, Object payload, Map<String, String> extraHeaders) throws Exception {
-        String nonce = getNonce();
+    private Map<String, Object> sendRequest(String endpoint, Object payload, String nonce, String btoken) throws Exception {
         String bodyString = mapper.writeValueAsString(payload); // Jackson produces compact JSON by default
         String signature = generateSignature(bodyString, nonce);
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(apiBaseUrl + endpoint))
+                .timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + publishableKey)
                 .header("X-Mmpay-Nonce", nonce)
                 .header("X-Mmpay-Signature", signature)
                 .POST(HttpRequest.BodyPublishers.ofString(bodyString));
 
-        if (extraHeaders != null) {
-            extraHeaders.forEach(builder::header);
+        if (btoken != null) {
+            builder.header("X-Mmpay-Btoken", btoken);
         }
 
         HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
@@ -140,69 +179,49 @@ public class MMPaySDK {
     // --- Methods ---
 
     public Map<String, Object> handShake(String orderId, String nonce) throws Exception {
-        Map<String, String> payload = new HashMap<>();
+        String segment = this.isSandbox ? "sandbox-handshake" : "handshake";
+        return sendRequest("/payments/" + segment, orderPayload(orderId, nonce), nonce, null);
+    }
+
+    // The token stays local to this call, so parallel payments never swap tokens.
+    private Map<String, Object> sendWithToken(String action, String orderId, String nonce, Map<String, Object> payload) throws Exception {
+        String btoken = (String) handShake(orderId, nonce).get("token");
+        return sendRequest("/payments/" + (this.isSandbox ? "sandbox-" : "") + action, payload, nonce, btoken);
+    }
+
+    private Map<String, Object> orderPayload(String orderId, String nonce) {
+        Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("orderId", orderId);
         payload.put("nonce", nonce);
+        return payload;
+    }
 
-        String segment = this.isSandbox ? "sandbox-handshake" : "handshake";
-        Map<String, Object> response = sendRequest("/payments/" + segment, payload, null);
-        
-        if (response.containsKey("token")) {
-            this.btoken = (String) response.get("token");
-        }
-        return response;
+    // The currency is always MMK. The server rejects fields it does not know, so it is not sent.
+    private Map<String, Object> payPayload(PaymentRequest params, String nonce) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("appId", this.appId);
+        payload.put("nonce", nonce);
+        payload.put("amount", params.amount);
+        payload.put("orderId", params.orderId);
+        if (params.callbackUrl != null) payload.put("callbackUrl", params.callbackUrl);
+        if (params.customMessage != null) payload.put("customMessage", params.customMessage);
+        if (params.items != null) payload.put("items", params.items);
+        return payload;
     }
 
     public Map<String, Object> pay(PaymentRequest params) throws Exception {
         String nonce = getNonce();
-
-        ObjectNode xPayload = mapper.valueToTree(params);
-        xPayload.put("appId", this.appId);
-        xPayload.put("nonce", nonce);
-
-        // 1. Handshake
-        handShake(params.orderId, nonce);
-
-        // 2. Pay
-        Map<String, String> headers = new HashMap<>();
-        headers.put("X-Mmpay-Btoken", this.btoken);
-
-        String segment = this.isSandbox ? "sandbox-create" : "create";
-        return sendRequest("/payments/" + segment, xPayload, headers);
+        return sendWithToken("create", params.orderId, nonce, payPayload(params, nonce));
     }
 
     public Map<String, Object> get(PayGetRequest params) throws Exception {
         String nonce = getNonce();
-
-        ObjectNode xPayload = mapper.valueToTree(params);
-        xPayload.put("nonce", nonce);
-
-        // 1. Handshake
-        handShake(params.orderId, nonce);
-
-        // 2. Get
-        Map<String, String> headers = new HashMap<>();
-        headers.put("X-Mmpay-Btoken", this.btoken);
-
-        String segment = this.isSandbox ? "sandbox-get" : "get";
-        return sendRequest("/payments/" + segment, xPayload, headers);
+        return sendWithToken("get", params.orderId, nonce, orderPayload(params.orderId, nonce));
     }
 
     public Map<String, Object> cancel(PayCancelRequest params) throws Exception {
         String nonce = getNonce();
-
-        ObjectNode xPayload = mapper.valueToTree(params);
-        xPayload.put("nonce", nonce);
-
-        // 1. Handshake
-        handShake(params.orderId, nonce);
-
-        // 2. Cancel
-        Map<String, String> headers = new HashMap<>();
-        headers.put("X-Mmpay-Btoken", this.btoken);
-
-        String segment = this.isSandbox ? "sandbox-cancel" : "cancel";
-        return sendRequest("/payments/" + segment, xPayload, headers);
+        return sendWithToken("cancel", params.orderId, nonce, orderPayload(params.orderId, nonce));
     }
 
     // --- Verification & Listening ---
@@ -211,11 +230,32 @@ public class MMPaySDK {
         try {
             if (payload == null || nonce == null || expectedSignature == null) return false;
             String generatedSignature = generateSignature(payload, nonce);
-            return generatedSignature.equals(expectedSignature);
+            return safeEquals(generatedSignature, expectedSignature);
         } catch (Exception e) {
             e.printStackTrace();
             return false;
         }
+    }
+
+    /**
+     * Answers the GET request MMPay sends to your callback URL when you press "Verify and save"
+     * in the developer console. Returns the challenge to send back as plain text with status 200,
+     * or null when the request is not a valid verification: answer 403 then.
+     */
+    public String verifyWebhook(Map<String, String> query, String verifyToken) {
+        if (verifyToken == null || verifyToken.isEmpty()) {
+            throw new IllegalArgumentException("Webhook verification failed: Missing verify token.");
+        }
+        String token = query.get("mmpay_verify_token");
+        String challenge = query.get("mmpay_challenge");
+        if (!"subscribe".equals(query.get("mmpay_mode")) || token == null || challenge == null || challenge.isEmpty()) {
+            return null;
+        }
+        return safeEquals(token, verifyToken) ? challenge : null;
+    }
+
+    private static boolean safeEquals(String a, String b) {
+        return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
     }
 
     public MMPaySDK listen(String payload, String nonce, String expectedSignature) {

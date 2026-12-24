@@ -18,9 +18,11 @@ Add the dependency to your pom.xml (Maven):
 <dependency>     
     <groupId>com.mmpay</groupId>     
     <artifactId>mmpay-java-sdk</artifactId>
-    <version>1.0.1</version> 
+    <version>1.1.0</version> 
 </dependency> 
 ```
+
+To build it from source instead (Java 11 or higher), run `mvn install` in a clone of this repository.
 
 ----
 
@@ -56,7 +58,7 @@ MMPaySDK mmpayX = new MMPaySDK(options);
 **Method Signature**
 
 ```java
-pay(PaymentRequest: payRequest)
+pay(PaymentRequest payRequest)
 ```
 
 **Implementation**
@@ -119,7 +121,7 @@ try {
 
 ----
 
-### 4. Retrieve a Payment Information
+## 🚀 4. Retrieve a Payment Information
 
 **Method Signature**
 
@@ -176,7 +178,7 @@ try {
 
 ----
 
-### 5. Cancel a Payment
+## 🚀 5. Cancel a Payment
 
 **Method Signature**
 
@@ -315,7 +317,6 @@ public class MMPayConfig {
 package com.yourcompany.app.controller;
 
 import com.mmpay.sdk.MMPaySDK;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -338,16 +339,10 @@ public class MMPayWebhookController {
             @RequestHeader("X-Mmpay-Signature") String signature,
             @RequestBody String payloadString) {
 
-        try {
-            // The listen method verifies the signature and triggers the correct event listener
-            mmPaySDK.listen(payloadString, nonce, signature);
-            return ResponseEntity.ok(Map.of("received", true));
-            
-        } catch (Exception e) {
-            // If listen() throws an error (e.g., signature mismatch)
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                                 .body(Map.of("received", false));
-        }
+        // Verifies the signature and calls the matching listener.
+        // A failure, such as a signature mismatch, goes to the onError listener.
+        mmPaySDK.listen(payloadString, nonce, signature);
+        return ResponseEntity.ok(Map.of("received", true));
     }
 }
 ```
@@ -355,7 +350,54 @@ public class MMPayWebhookController {
 
 ---
 
-## 💡 7. Error Codes
+## ✅ 7. Verifying Your Webhook (Going Live)
+
+Needs version 1.1.0 or later.
+
+Your production keys go live once your production callback URL is verified in the developer console.
+
+1. Choose a verify token (8 to 128 characters) and set it on your server, for example as `MMPAY_VERIFY_TOKEN`.
+2. Add a `GET` handler on the same path as your `POST` webhook, and deploy it.
+3. In the console, open your application, go to **Go live**, enter the callback URL and the same token, and press **Verify and save**.
+
+MMPay then sends a `GET` request to your callback URL with these query parameters:
+
+| Parameter | Description |
+| :--- | :--- |
+| **`mmpay_mode`** | Always `subscribe` |
+| **`mmpay_verify_token`** | The verify token you entered in the console |
+| **`mmpay_challenge`** | A random string that you must send back |
+
+Answer with status `200` and the challenge as plain text within 10 seconds. The URL must be public and use `https`. Redirects are not followed.
+
+**Method Signature**
+
+```java
+verifyWebhook(Map<String, String> query, String verifyToken)
+```
+
+It returns the challenge when the request is valid, and `null` when it is not. It throws `IllegalArgumentException` if `verifyToken` is empty.
+
+**Implementation**
+
+```java
+// Add to MMPayWebhookController
+@Value("${mmpay.verify-token}")
+private String verifyToken;
+
+@GetMapping(value = "/mmpay", produces = "text/plain")
+public ResponseEntity<String> verifyMMPayWebhook(@RequestParam Map<String, String> query) {
+    String challenge = mmPaySDK.verifyWebhook(query, verifyToken);
+    if (challenge == null) {
+        return ResponseEntity.status(403).body("Forbidden");
+    }
+    return ResponseEntity.ok(challenge);
+}
+```
+
+---
+
+## 💡 8. Error Codes
 
 **HMac Layer (SERVER Side)**
 

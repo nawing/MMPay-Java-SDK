@@ -6,6 +6,8 @@ public class SDKOptions {
     public String secretKey;
     public String apiBaseUrl;
 
+    public SDKOptions() {}
+
     public SDKOptions(String appId, String publishableKey, String secretKey, String apiBaseUrl) {
         this.appId = appId;
         this.publishableKey = publishableKey;
